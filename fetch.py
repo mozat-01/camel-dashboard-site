@@ -190,6 +190,20 @@ def api(cfg, path, **params):
     return data
 
 
+def datechunks(a, b, days=30):
+    """把闭区间 [a,b] 切成不超过 days 天的若干闭区间。
+
+    后端 spins 接口对区间长度有 90 天硬上限：超过就直接 HTTP 400（2026-12-02 实测
+    91/92 天必挂，换起点一样挂），正好 90 天也已经重到会间歇 503。这里按 30 天切，
+    单段实测 1~15s，而 89 天一次要 131s。
+    """
+    d0 = dt.date.fromisoformat(a); d1 = dt.date.fromisoformat(b)
+    while d0 <= d1:
+        hi = min(d1, d0 + dt.timedelta(days=days - 1))
+        yield d0.isoformat(), hi.isoformat()
+        d0 = hi + dt.timedelta(days=1)
+
+
 def daterange(a, b):
     d0 = dt.date.fromisoformat(a); d1 = dt.date.fromisoformat(b)
     while d0 <= d1:
@@ -301,13 +315,18 @@ def main():
         print(".", end="", flush=True)
     print()
 
-    print("· 逐日新玩家")
-    h = api(cfg, "spins", **{"from": "2026-09-01", "to": B, "limit": 1})
+    print("· 逐日新玩家", end="", flush=True)
+    # 分段拉再按 uid 取最早一天。各段合起来覆盖范围与原来的单次请求完全一致，
+    # 取 min 合并等价；2026-12-01 起单次请求超 90 天被后端 400，看板因此停更 5 班。
     first = {}
-    for r in h.get("rows", []):
-        d = riyadh_day(r["settledAt"])
-        if r["uid"] not in first or d < first[r["uid"]]:
-            first[r["uid"]] = d
+    for lo, hi in datechunks("2026-09-01", B):
+        h = api(cfg, "spins", **{"from": lo, "to": hi, "limit": 1})
+        for r in h.get("rows", []):
+            d = riyadh_day(r["settledAt"])
+            if r["uid"] not in first or d < first[r["uid"]]:
+                first[r["uid"]] = d
+        print(".", end="", flush=True)
+    print()
     newp = {}
     for d in first.values():
         newp[d] = newp.get(d, 0) + 1
