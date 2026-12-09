@@ -78,6 +78,53 @@ DELETE 同一路径 = 登出
 
 ⇒ 停机的结果是「页面数据停在上一天」，而不是「页面变空白或半截」。
 
+### 🔴 两种 503 不是一回事，别混
+
+| 现象 | 是什么 | 怎么办 |
+|---|---|---|
+| 503 **亚秒级**返回，页面标题是 `Game update` | 真·停机维护（游戏更新） | 退避等它起来，`MAINTENANCE_WAITS` 已覆盖 |
+| 503 **跑满约 15 秒**才返回 | 查询被网关掐断，后台活得好好的 | **切小区间**（`datechunks(days=)`），退避毫无意义 |
+| HTTP 400 秒回 | 撞上 uid 级接口 90 天区间上限 | 同样是切小区间 |
+
+第二条是 2026-12-09 停更 6 天的根因：12-02 把分段定成 30 天时单段 1~15s 刚好压线，
+一周后数据量涨上来就普遍超时。**这条线会随数据量自己往前压**，再停更先量单段耗时，
+接近 10s 就继续往下切，别去调退避时间。
+
+---
+
+## 🔴 停更告警（watchdog）
+
+camel 的招牌失败是**失败时报成功**：抓数那步 `continue-on-error`，失败后 guard 判
+「没有 data.json → 保留上一版页面」，整条 run 照样标 **success**。
+2026-12-02 停更 31 小时、2026-12-09 停更 6 天 28 班，两次都是「Actions 全绿」。
+
+⇒ **判停更绝不能看绿勾**，只能看：
+- 线上页脚的「抓取于」，或
+- `git log origin/main` 有没有新的「刷新看板」提交，或
+- run 的**时长**（正常 20~30 分钟，抓数早退会掉到 ~6 分钟）
+
+`watchdog.sh` 就是干这个的：每 2 小时拉一次线上页面，页面超过 14 小时没更新、
+或数据末日比沙特昨天落后 3 天以上，就发飞书告警（同一故障 6 小时内只叫一次；
+拉不到页面一律不报警——网络不通 ≠ 看板停更）。
+
+🛑 **它必须独立于跑批存活**：跑批在 GitHub Actions，告警在常开 iMac `172.28.4.128`
+的 launchd（`com.camel.dashboard.watchdog`，每 7200 秒）。
+写进跑批里的告警，在跑批自己没跑起来时一行都不会执行。
+
+实际在跑的是 `~/DataGripProjects/camel-watchdog/` 下的副本，改完这里要同步过去：
+
+```bash
+scp watchdog.sh mozat@172.28.4.128:~/DataGripProjects/camel-watchdog/
+```
+
+查它活没活：
+
+```bash
+ssh mozat@172.28.4.128 'launchctl list | grep camel; tail -5 ~/DataGripProjects/camel-watchdog/logs/watchdog.log'
+```
+
+飞书 webhook 走 `notify.py`，从 `~/.dashboard_alert_webhook` 读，**不在仓库里**。
+
 ---
 
 ## 配置项（config.env / config.ci.env）
