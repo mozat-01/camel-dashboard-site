@@ -123,7 +123,20 @@ scp watchdog.sh mozat@172.28.4.128:~/DataGripProjects/camel-watchdog/
 ssh mozat@172.28.4.128 'launchctl list | grep camel; tail -5 ~/DataGripProjects/camel-watchdog/logs/watchdog.log'
 ```
 
-飞书 webhook 走 `notify.py`，从 `~/.dashboard_alert_webhook` 读，**不在仓库里**。
+### 告警发到哪个群
+
+飞书自定义机器人**一个群一条 URL**，是在群设置里现建出来的，没法把同一条加到别的群；
+要换群就在目标群里新建一个机器人、拿新 URL 覆盖掉下面那个文件。
+
+camel 用自己的那条，放在 `~/DataGripProjects/camel-watchdog/alert_webhook`（一行一个 URL，
+`chmod 600`，`.gitignore` 已挡）。`watchdog.sh` 启动时把它 export 成 `CAMEL_ALERT_WEBHOOK`，
+`notify.py` 的查找顺序是「项目专属环境变量 → `~/.dashboard_alert_webhook`」，所以
+camel 走自己的群，City Hop / CityPLX / SoulMap / Invader 仍走共用的那条，互不影响。
+
+❗**用文件而不是 launchd 的 `EnvironmentVariables`**，是为了让手动跑和定时跑发去同一个群——
+环境变量只在 launchd 里有，你 ssh 过去 `bash watchdog.sh` 会悄悄回退到共用的那条。
+
+🛑 webhook 等于「谁拿到都能往那个群发消息」，别提交、别贴进聊天记录。
 
 ---
 

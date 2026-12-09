@@ -11,3 +11,6 @@ __pycache__/
 # 本地渲染的产物（CI 产出的在 site/，那个要提交）
 /../04-Treasure-Camel.html
 logs/
+
+# 飞书告警 webhook（凭据）
+alert_webhook

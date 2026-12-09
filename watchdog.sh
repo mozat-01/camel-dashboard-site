@@ -26,6 +26,13 @@ PY=/usr/bin/python3
 
 mkdir -p logs
 LOG="logs/watchdog.log"
+
+# 告警发到哪个飞书群：同目录下的 alert_webhook（一行一个 URL）。
+# 🛑 这是凭据，chmod 600、**绝不提交**（.gitignore 已挡）：谁拿到都能往那个群发消息。
+# 没有这个文件就回退到 notify.py 的默认查找（~/.dashboard_alert_webhook，
+# 与 City Hop / CityPLX / SoulMap / Invader 共用的那条）。
+# ❗用文件而不是 launchd 的环境变量，是为了让**手动跑和定时跑发去同一个群**。
+[ -f alert_webhook ] && export CAMEL_ALERT_WEBHOOK="$(head -1 alert_webhook)"
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 BOARD="https://camel-dashboard-site.pages.dev/"
