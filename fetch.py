@@ -24,6 +24,19 @@ BASE = f"/app/{APP}/v1/admin/analytics"
 # 所有路径都挡，包括登录接口。游戏更新是常态，定时跑一定会撞上，所以统一退避重试。
 MAINTENANCE_WAITS = [30, 60, 120, 240, 480]   # 秒，累计约 15 分钟
 
+# 2026-12-09：后端（或它前面的网关）有一条**约 15 秒的硬超时**，查询跑超了就被掐断，
+# 对外同样返回 503，和停机维护长得一模一样。实测分界非常干净：
+#   spins   1/3/7 天 → 200（1~4s）、10 天 → 200（7.8s）、15/20/30 天 → 503（全部正好 15.4s）
+#   users   7 天 → 2.8s、10 天 → 3.3s、14 天 → 7.9s、20/30 天 → 503（15.3s）
+# 同一段 30 天连试三次得到 503/503/200(13.3s)——压着线，所以表现为「时灵时不灵」。
+# 这两种 503 要用完全不同的策略：
+#   停机维护 → 整站挂了，只能长退避等它起来（MAINTENANCE_WAITS，约 15 分钟）
+#   网关超时 → 后台活得好好的，等多久都没用，是这次查询太重；短间隔再碰几次运气，
+#              真正的解法是把区间切小（见 datechunks）。
+# 判别依据就是耗时：停机是 nginx 直接吐维护页（亚秒级），超时必然接近 15 秒。
+SLOW_503_SECS = 12                      # 503 来得比这慢 = 网关超时，不是停机
+TIMEOUT_WAITS = [5, 10, 20, 30, 60]     # 超时型 503 的快速重试，累计约 2 分钟
+
 # 2026-11-18：后端把 analytics 查询改成了异步排队。冷查询不再直接 503，
 # 而是返回 202 + {"code": "analytics_pending"}；按 Retry-After 用**同一 URL 和
 # 同一筛选**继续 GET，直到 200。改日期重开等于重新排队，拿不到原来那份结果。
@@ -47,10 +60,12 @@ def http_json(req, what, tries=3):
     返回 (data, None) 或在彻底失败时 (None, 原因)。401 直接上抛由调用方处理。
     """
     waits = list(MAINTENANCE_WAITS)
+    tmo_waits = list(TIMEOUT_WAITS)
     attempt = 0
     waited = 0.0      # 排队累计等待
     polls = 0
     while True:
+        t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 body = r.read()
@@ -77,12 +92,23 @@ def http_json(req, what, tries=3):
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise
-            if is_maintenance(e.code) and waits:
-                w = waits.pop(0)
-                print(f"  后台停机维护中（HTTP {e.code}），{w}s 后重试…（{what}）")
-                time.sleep(w)
-                continue
             if is_maintenance(e.code):
+                # 慢 503 = 网关把查询掐了；快 503 = 整站停机维护。两者退避策略不同。
+                slow = (time.time() - t0) >= SLOW_503_SECS
+                pool = tmo_waits if slow else waits
+                if pool:
+                    w = pool.pop(0)
+                    if slow:
+                        print(f"  查询被网关掐断（HTTP {e.code}，跑了 {time.time()-t0:.0f}s），"
+                              f"{w}s 后重试…（{what}）")
+                    else:
+                        print(f"  后台停机维护中（HTTP {e.code}），{w}s 后重试…（{what}）")
+                    time.sleep(w)
+                    continue
+                if slow:
+                    return None, (f"查询每次都被网关掐断（HTTP {e.code}，约 15s 超时），"
+                                  f"重试 {len(TIMEOUT_WAITS)} 次都没过——这是查询太重不是后台挂了，"
+                                  f"把区间切小（见 datechunks）才管用")
                 return None, f"后台持续停机维护（HTTP {e.code}），已等待约 15 分钟仍未恢复"
             attempt += 1
             if attempt >= tries:
@@ -190,12 +216,19 @@ def api(cfg, path, **params):
     return data
 
 
-def datechunks(a, b, days=30):
+def datechunks(a, b, days=7):
     """把闭区间 [a,b] 切成不超过 days 天的若干闭区间。
 
-    后端 spins 接口对区间长度有 90 天硬上限：超过就直接 HTTP 400（2026-12-02 实测
-    91/92 天必挂，换起点一样挂），正好 90 天也已经重到会间歇 503。这里按 30 天切，
-    单段实测 1~15s，而 89 天一次要 131s。
+    两条互相独立的后端限制都要躲：
+      ① **90 天硬上限**：spins / users 区间超过 90 天直接 HTTP 400（2026-12-02 实测
+         91/92 天必挂，换起点一样挂）。
+      ② **约 15 秒网关超时**（2026-12-09 实测，见 SLOW_503_SECS 处）：区间越长查询越慢，
+         超过 15s 就被掐成 503，而且**退避重试完全没用**——每次都是同一个慢查询。
+
+    ❗②会随数据量增长自己往前压：12-02 定 days=30 时单段实测 1~15s（当时刚好在线下面），
+    一周后同样的 30 天段普遍跑过 15s，看板就连挂了 6 天。现在取 7 天，实测单段 1.9~3.6s，
+    离 15s 有 4 倍余量。**以后再停更先量单段耗时，接近 10s 就该继续往下切**，
+    别再去调退避时间——那是在等一个永远不会好的查询。
     """
     d0 = dt.date.fromisoformat(a); d1 = dt.date.fromisoformat(b)
     while d0 <= d1:
@@ -258,6 +291,12 @@ def fetch_users(cfg, a, b, page_size=100, cap=5000):
     这是后台唯一一个给 uid 级数据的 metric（其余值返回 invalid_analytics_users_query）。
     字段：firstSeenAt / totalSpins / paidSpins / wageredCoins / netConsumedCoins /
           loopsCoinsSpent / currentBalance 等 —— 玩家分层与余额分布全靠它。
+
+    ⚠️ 这是全脚本唯一还压着 15s 网关超时的调用：区间 = FUNNEL_DAYS（现在 10 天），
+    实测 7 天 2.8s / 10 天 3.3s / 14 天 7.9s / 20 天就 503 了，冷查询偶尔也会冲过 15s
+    （靠 TIMEOUT_WAITS 的快速重试捞回来）。**不要加大 FUNNEL_DAYS**；数据量继续涨的话
+    这里早晚要改成分段拉再按 uid 合并，但 currentBalance 是时点快照、totalSpins 是区间
+    累计，两者合并规则不同，不能照搬 datechunks 那套 min() 合并。
     """
     users, page = [], 1
     while len(users) < cap:
