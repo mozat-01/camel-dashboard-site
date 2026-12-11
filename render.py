@@ -43,7 +43,6 @@ rgp, rac, rex = RC["gameplay"], RC["activation"], RC["exchanges"]
 rnet = int(rgp["netCoins"])
 rrtp = float(rgp["awardedCoins"]) / float(rgp["wageredCoins"]) * 100 if float(rgp["wageredCoins"]) else 0
 
-gp, ex = S["gameplay"], S["exchanges"]
 rev = {e["eventName"]: e for e in RC["funnel"]}
 RE = lambda k, f="players": rev[k][f] if k in rev else 0
 # 窗口内「去重兑换人数」：后端 combinedExchanges 与 exchanges.successful 同源（实测 players=49
@@ -304,7 +303,9 @@ for r in D["crossgame"]:
         continue
     f3 = lambda a, b: int(r[a]) / int(r[b]) * 100 if int(r[b]) else 0
     cg.append((r["g"], int(r["uu"]), f3("num1", "den1"), f3("num3", "den3"), f3("num7", "den7")))
-CW = D.get("crosswin") or S
+# crosswin 现在一定存在（由逐日值拼出来），不再回退到全窗——全窗对象已经瘦身成
+# 只有 range/daily/activeRetention，没有 gameplay，回退会直接 KeyError。
+CW = D["crosswin"]
 car = CW["activeRetention"]["retention"]
 cg.append(("★ Treasure Camel", CW["gameplay"]["activePlayers"],
            float(car[0]["rate"])*100, float(car[1]["rate"])*100, float(car[2]["rate"])*100))

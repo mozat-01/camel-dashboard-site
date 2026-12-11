@@ -37,6 +37,52 @@ MAINTENANCE_WAITS = [30, 60, 120, 240, 480]   # 秒，累计约 15 分钟
 SLOW_503_SECS = 12                      # 503 来得比这慢 = 网关超时，不是停机
 TIMEOUT_WAITS = [5, 10, 20, 30, 60]     # 超时型 503 的快速重试，累计约 2 分钟
 
+# 2026-12-11：503 还有**第三种**，和前两种长得又不一样，别再只按耗时判。
+# 这次挂的是 summary（聚合接口）：它走 2026-11-18 起的异步排队通道，轮询过程中会
+# 零星吐 503，body 是 **JSON**（停机维护吐的是 nginx 的 HTML 维护页）：
+#   {"error":{"code":"analytics_unavailable","message":"Analytics are temporarily
+#     unavailable","retryable":true},"requestId":"…"}
+# 它 2~5 秒就返回，按耗时判会被当成「整站停机维护」→ 走 15 分钟长退避 → 退完放弃；
+# 而后台其实活得好好的（同一时刻登录正常、1 天窗口 0.5 秒出结果）。
+# 真实含义是「排队中的那份报告这一下没取到」，retryable=true，继续轮询即可，
+# **不该消耗停机退避的额度**。判别依据是 body 不是耗时。
+def is_queue_hiccup(e):
+    """503 的 body 是 JSON analytics_unavailable → 排队抖动，不是停机。
+
+    ❗会把 e 的 body 读掉，调用方不要再 e.read()。
+    """
+    try:
+        j = json.loads(e.read().decode())
+    except Exception:
+        return False
+    return isinstance(j, dict) and (j.get("error") or {}).get("code") == "analytics_unavailable"
+
+
+def merge_active_retention(day_ar, a, b):
+    """把逐日 activeRetention 按**人日**合并成区间值。
+
+    后端这组是人日口径：分母 eligiblePlayerDays = 区间内「还能观察到第 N 天」的活跃人日，
+    分子 returnedPlayerDays = 其中第 N 天回来了的。按天相加等价于直接要整段
+    —— 2026-12-11 拿 12-08 那版数据对过账，10-01~12-08 的 D1/D3/D7 与后端全窗值
+    逐位相同（4211/7093、3630/6744、2963/6084）。
+    ⚠️ 只有人日口径能这么加。旁边的 retention 那组是**去重人数**，同一个人跨天会重复，
+       按天相加必然虚高，不要照抄这个函数。
+    """
+    out = []
+    for k in (1, 3, 7):
+        num = den = 0
+        for d, ar in day_ar.items():
+            if not (a <= d <= b):
+                continue
+            for x in ar:
+                if x["day"] == k:
+                    num += int(x["returnedPlayerDays"])
+                    den += int(x["eligiblePlayerDays"])
+        out.append({"day": k, "eligiblePlayerDays": den, "returnedPlayerDays": num,
+                    "rate": (num / den) if den else None})
+    return out
+
+
 # 2026-11-18：后端把 analytics 查询改成了异步排队。冷查询不再直接 503，
 # 而是返回 202 + {"code": "analytics_pending"}；按 Retry-After 用**同一 URL 和
 # 同一筛选**继续 GET，直到 200。改日期重开等于重新排队，拿不到原来那份结果。
@@ -64,6 +110,7 @@ def http_json(req, what, tries=3):
     attempt = 0
     waited = 0.0      # 排队累计等待
     polls = 0
+    hiccups = 0       # 排队期间的 analytics_unavailable 次数
     while True:
         t0 = time.time()
         try:
@@ -93,6 +140,20 @@ def http_json(req, what, tries=3):
             if e.code == 401:
                 raise
             if is_maintenance(e.code):
+                # 三种 503，判别顺序：先看 body（排队抖动），再看耗时（网关超时 / 停机维护）。
+                if is_queue_hiccup(e):
+                    hiccups += 1
+                    if waited + 3 > PENDING_BUDGET:
+                        return None, (f"排队期间后台反复吐 analytics_unavailable"
+                                      f"（HTTP {e.code}，{hiccups} 次），等满 {PENDING_BUDGET}s "
+                                      f"仍没出结果——是这份报告算不出来，不是后台挂了，"
+                                      f"把窗口切小（见 merge_active_retention）")
+                    if hiccups == 1:
+                        print(f"  排队中后台临时取不到结果（HTTP {e.code} "
+                              f"analytics_unavailable），继续轮询…（{what}）")
+                    time.sleep(3)
+                    waited += 3
+                    continue
                 # 慢 503 = 网关把查询掐了；快 503 = 整站停机维护。两者退避策略不同。
                 slow = (time.time() - t0) >= SLOW_503_SECS
                 pool = tmo_waits if slow else waits
@@ -323,8 +384,8 @@ def main():
            "fetched_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
 
     print(f"窗口 {A} ~ {B}（漏斗/发放只看 {RA} ~ {B}）")
-    print("· 全窗 summary")
-    out["summary"] = api(cfg, "summary", **{"from": A, "to": B})
+    # ❗全窗 summary（90 天）和跨游戏对比窗 summary（71 天）这两个长窗口请求
+    #   2026-12-11 起已删掉，改由下面的逐日扫描拼出来，原因见那一段的注释。
 
     print(f"· 最近 {FD} 天 summary（漏斗 + Credits 来源）")
     out["recent"] = api(cfg, "summary", **{"from": RA, "to": B})
@@ -332,27 +393,62 @@ def main():
     print(f"· 最后一个完整日 summary（{B}，用于顶部 KPI）")
     out["lastday"] = api(cfg, "summary", **{"from": B, "to": B})
 
-    print(f"· 跨游戏对比同窗 summary（{CG} ~ {B}）")
-    out["crosswin"] = api(cfg, "summary", **{"from": CG, "to": B})
-
     print(f"· 玩家逐人明细（{RA} ~ {B}）")
     out["users"] = fetch_users(cfg, RA, B)
     print(f"  拿到 {len(out['users'])} 人")
 
-    print("· 逐日留存", end="", flush=True)
+    # ── 逐日 summary：所有区间聚合都由它拼出来（2026-12-11 改）─────────────
+    # 原来这里只为留存表拉逐日，全窗（90 天）和跨游戏窗（71 天）另外各发一个长窗口请求。
+    # 12-11 起后端那两个请求**永远排不完**：202 排队 → 一直 pending，实测 90 天连续
+    # 轮询 25 分钟 / 164 次都没出结果；20/25/30/60 天同样出不来；14 天 19s、10 天 101s、
+    # 7 天 15s、1 天 0.5s 能出。分界在 14~20 天之间，而且会随数据量继续往前压。
+    # 两个长窗口要的东西都能从逐日值**精确**还原，逐日请求本来就在发，等于零额外成本：
+    #   · 全窗 summary 实际只被 render 用到 daily[]（逐日活跃/spin/流水/净币），本就是逐日值
+    #   · 跨游戏窗要 D1/D3/D7 —— 人日口径，按天相加 = 全窗值（见 merge_active_retention）
+    #   · 跨游戏窗要去重活跃人数 —— spins?limit=1 分段取 uid 并集，实测 11-27~12-10
+    #     并集 722 人 = 后端 activePlayers 722，一个不差
+    # ❗以后再想要「某个区间的聚合值」，先问这个指标能不能按天加；能加就走这条路，
+    #   别再去发长窗口请求——那条路已经堵死了。
+    print(f"· 逐日 summary（{A} ~ {B}；留存表、全窗、跨游戏窗都由它拼）", end="", flush=True)
     out["retention_daily"] = []
-    for d in daterange(RS, B):
+    daily_rows, day_ar = [], {}
+    for d in daterange(A, B):
         j = api(cfg, "summary", **{"from": d, "to": d})
+        row = (j.get("daily") or [None])[0]
+        if row:
+            daily_rows.append(row)
         ar = j["activeRetention"]["retention"]
-        co = j["retention"]
-        out["retention_daily"].append({
-            "date": d, "active": j["gameplay"]["activePlayers"],
-            "ar": [{"d": x["day"], "num": x["returnedPlayerDays"],
-                    "den": x["eligiblePlayerDays"], "rate": x["rate"]} for x in ar],
-            "co": [{"d": x["day"], "num": x["returnedPlayers"],
-                    "den": x["eligiblePlayers"], "rate": x["rate"]} for x in co]})
+        day_ar[d] = ar
+        if d >= RS:        # 留存表起点比窗口起点晚几天，口径不动
+            co = j["retention"]
+            out["retention_daily"].append({
+                "date": d, "active": j["gameplay"]["activePlayers"],
+                "ar": [{"d": x["day"], "num": x["returnedPlayerDays"],
+                        "den": x["eligiblePlayerDays"], "rate": x["rate"]} for x in ar],
+                "co": [{"d": x["day"], "num": x["returnedPlayers"],
+                        "den": x["eligiblePlayers"], "rate": x["rate"]} for x in co]})
         print(".", end="", flush=True)
     print()
+
+    out["summary"] = {
+        "range": {"from": A, "to": B, "timezone": "Asia/Riyadh"},
+        "daily": daily_rows,
+        "activeRetention": {"retention": merge_active_retention(day_ar, A, B)},
+        "assembled_from": "逐日 summary 拼接（后端长窗口排不完，见上方注释）"}
+
+    print(f"· 跨游戏对比窗（{CG} ~ {B}）：留存按人日合并，去重活跃取 spins 分段 uid 并集",
+          end="", flush=True)
+    cw_uids = set()
+    for lo, hi in datechunks(CG, B):
+        h = api(cfg, "spins", **{"from": lo, "to": hi, "limit": 1})
+        cw_uids |= {r["uid"] for r in h.get("rows", [])}
+        print(".", end="", flush=True)
+    print()
+    out["crosswin"] = {
+        "range": {"from": CG, "to": B, "timezone": "Asia/Riyadh"},
+        "gameplay": {"activePlayers": len(cw_uids)},
+        "activeRetention": {"retention": merge_active_retention(day_ar, CG, B)},
+        "assembled_from": "逐日 summary + spins 分段 uid 并集"}
 
     print("· 逐日新玩家", end="", flush=True)
     # 分段拉再按 uid 取最早一天。各段合起来覆盖范围与原来的单次请求完全一致，
