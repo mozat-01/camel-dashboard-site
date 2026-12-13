@@ -120,6 +120,32 @@ DELETE 同一路径 = 登出
 
 **以后想要某个区间的聚合值，先问这个指标能不能按天加。**
 
+### 🔴 uid 级明细也已经分段了（2026-12-13）
+
+`fetch_users`（`users?metric=active_players`）是最后一个单次拉长区间的调用，区间 =
+`FUNNEL_DAYS`（10 天）。12-11~12-12 连挂 5 班、停更约 28 小时后自己恢复，CI 日志里是
+「查询被网关掐断（HTTP 503，跑了 15/20/20/16/16s）」，快速重试 5 次都没过。
+
+⚠️ **这个问题本地量不出来**：同一时刻本地 10 天只要 2.0~4.7s。CI 跑在 Azure
+centralus，离后端远、还赶上后端忙，同一个查询就 15~20s。**判断余量只能看 CI 日志里的
+「跑了 Ns」，不要拿本地耗时下结论。**
+
+现在按 `USERS_CHUNK_DAYS = 3` 分段拉、再按 `gameUserId` 合并。合并规则用 12-03~12-12
+的 531 人逐人对过账（单次 vs 分段，全字段一致、人数 531 = 531）：
+
+| 字段 | 性质 | 合并 |
+|---|---|---|
+| activityCount / totalSpins / paidSpins / wageredCoins / netConsumedCoins / loopsCoinsSpent | 区间累计 | 各段相加 |
+| firstSeenAt | 全局首见，不随区间裁剪 | 取最早 |
+| lastActiveAt | — | 取最晚 |
+| currentBalance | **时点快照，与区间无关** | 取最后抓的那段 |
+| platform | **按区间算**：段内单端给 ios/android，跨端给 mixed | 两段不一致 → `mixed` |
+
+❗`platform` 这条是实测踩出来的：照「取第一个非空」会把 `mixed` 丢成 `ios`。
+❗`currentBalance` 是抓数那几分钟的实时值、**不是窗口末日的余额**，两次调用之间会漂
+（531 人里就有 1 人从 107,137 变成 150,000）。
+❗**加新字段前先问它是「区间累计」还是「时点快照」**，两类合并规则不同，别一律相加。
+
 ---
 
 ## 🔴 停更告警（watchdog）

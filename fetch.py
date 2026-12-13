@@ -346,19 +346,24 @@ def num(v):
         return 0.0
 
 
-def fetch_users(cfg, a, b, page_size=100, cap=5000):
-    """分页拉 users?metric=active_players 的逐人明细。
+USERS_CHUNK_DAYS = 3
+USERS_SUM_FIELDS = ("activityCount", "totalSpins", "paidSpins",
+                    "wageredCoins", "netConsumedCoins", "loopsCoinsSpent")
 
-    这是后台唯一一个给 uid 级数据的 metric（其余值返回 invalid_analytics_users_query）。
-    字段：firstSeenAt / totalSpins / paidSpins / wageredCoins / netConsumedCoins /
-          loopsCoinsSpent / currentBalance 等 —— 玩家分层与余额分布全靠它。
 
-    ⚠️ 这是全脚本唯一还压着 15s 网关超时的调用：区间 = FUNNEL_DAYS（现在 10 天），
-    实测 7 天 2.8s / 10 天 3.3s / 14 天 7.9s / 20 天就 503 了，冷查询偶尔也会冲过 15s
-    （靠 TIMEOUT_WAITS 的快速重试捞回来）。**不要加大 FUNNEL_DAYS**；数据量继续涨的话
-    这里早晚要改成分段拉再按 uid 合并，但 currentBalance 是时点快照、totalSpins 是区间
-    累计，两者合并规则不同，不能照搬 datechunks 那套 min() 合并。
-    """
+def _as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _users_one(cfg, a, b, page_size, cap):
+    """拉单段 [a,b] 的逐人明细（分页直到 total 取完）。"""
     users, page = [], 1
     while len(users) < cap:
         j = api(cfg, "users", **{"from": a, "to": b, "metric": "active_players",
@@ -372,6 +377,64 @@ def fetch_users(cfg, a, b, page_size=100, cap=5000):
         page += 1
     return users
 
+
+def fetch_users(cfg, a, b, page_size=100, cap=5000, days=USERS_CHUNK_DAYS):
+    """分段拉 users?metric=active_players 的逐人明细，再按 gameUserId 合并。
+
+    这是后台唯一一个给 uid 级数据的 metric（其余值返回 invalid_analytics_users_query）。
+    字段：firstSeenAt / totalSpins / paidSpins / wageredCoins / netConsumedCoins /
+          loopsCoinsSpent / currentBalance 等 —— 玩家分层与余额分布全靠它。
+
+    2026-12-13 改成分段。原来是**单次拉 FUNNEL_DAYS（10 天）**，是全脚本最后一个
+    压着 15 秒网关超时的调用，12-11~12-12 连挂 5 班（CI 里实测 15/20/20/16/16s
+    全被掐断，快速重试 5 次都没过），看板停更约 28 小时后自己恢复。
+    ⚠️ **本地量不出这个问题**：同一时刻本地 10 天只要 2.0~4.7s，CI 在 Azure
+    centralus、离后端远、还赶上后端忙，同一查询就跑到 15~20s。**别用本地耗时
+    判断余量**，要看 CI 日志里的「跑了 Ns」。
+
+    合并规则（2026-12-13 用 12-03~12-12 的 531 人逐人对过账，单次 vs 两段 5 天）：
+      · activityCount / totalSpins / paidSpins / wageredCoins / netConsumedCoins /
+        loopsCoinsSpent —— **区间累计，各段相加**（531 人 0 处不符）
+      · firstSeenAt —— 全局首见时间、不随区间裁剪，**取最早**（0 处不符）
+      · lastActiveAt —— **取最晚**（0 处不符）
+      · currentBalance —— **时点快照，与区间无关**，取最后抓的那段的值。
+        531 人里有 1 人两次调用之间余额真的变了（107,137 → 150,000），
+        那是实时漂移不是合并错；也因此**余额分布的「时点」是抓数那几分钟，不是窗口末日**。
+      · 并集人数与单次完全一致（531 = 531）。
+    ❗想加新字段先问它是「区间累计」还是「时点快照」，两类合并规则不同，别一律相加。
+    """
+    merged = {}
+    for lo, hi in datechunks(a, b, days=days):
+        for u in _users_one(cfg, lo, hi, page_size, cap):
+            gid = u.get("gameUserId")
+            cur = merged.get(gid)
+            if cur is None:
+                merged[gid] = dict(u)
+                continue
+            for k in USERS_SUM_FIELDS:
+                v = _as_int(cur.get(k)) + _as_int(u.get(k))
+                # 后台这几个字段有的给数字有的给字符串，按原来的类型回写
+                cur[k] = str(v) if isinstance(cur.get(k), str) else v
+            fa, fb = cur.get("firstSeenAt"), u.get("firstSeenAt")
+            if fb and (not fa or fb < fa):
+                cur["firstSeenAt"] = fb
+            la, lb = cur.get("lastActiveAt"), u.get("lastActiveAt")
+            if lb and (not la or lb > la):
+                cur["lastActiveAt"] = lb
+            if u.get("currentBalance") is not None:   # 时点快照：以最后一段为准
+                cur["currentBalance"] = u["currentBalance"]
+            # platform 是**按区间算出来的**：段内只用一个端就给 ios/android，
+            # 跨端就给 mixed。所以两段对不上（或任一段是 mixed）必须合成 mixed，
+            # 照「取第一个非空」会把 mixed 丢掉（2026-12-13 实测 531 人里有 1 人踩到）。
+            pa, pb = cur.get("platform"), u.get("platform")
+            if pb is not None:
+                cur["platform"] = pb if pa is None else (pa if pa == pb else "mixed")
+            for k in ("name", "region", "identityKind", "sourceApp", "externalUid"):
+                if cur.get(k) is None and u.get(k) is not None:
+                    cur[k] = u[k]
+        print(".", end="", flush=True)
+    print()
+    return list(merged.values())
 
 def main():
     cfg = load_config()
