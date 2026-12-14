@@ -23,7 +23,12 @@ permissions:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 2026-12-14 从 30 提到 50：正常一班就要 18~20 分钟（逐日 summary 92 次 +
+    # 逐日 spin 明细 92 次是大头），再撞上几次 15 秒网关超时、加上 TIMEOUT_WAITS
+    # 的退避（单个调用最多 5+10+20+30+60 = 125s），30 分钟会被撞满。
+    # 实测 49203089510 就是跑满 30 分被砍，而且**超时在 Actions 上显示成 cancelled**
+    # ——既不是绿勾也不是红叉，更容易被忽略。判停更还是看 origin/main 有没有新提交。
+    timeout-minutes: 50
 
     steps:
       - uses: actions/checkout@v4
