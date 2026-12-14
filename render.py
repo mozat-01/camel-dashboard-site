@@ -402,6 +402,46 @@ if U:
                  f'<tr><td>P25 / 中位 / P75 / P90</td><td class="num mono" colspan="3">'
                  f'{n(_q(.25))} / {n(_q(.5))} / {n(_q(.75))} / {n(_q(.9))}</td></tr>')
 
+# ── Camel 充值记录（开发 2026-12-13 需求）──────────────────────────
+# ❗页面上两句免责说明必须**常驻**，不能收进悬浮提示：这个数不是现金充值额，
+#   是「发起充值跳转后观察到的 Loops Coins 余额增加」，赠币/退款/期间消费都会混进来。
+# ❗只展示聚合值；接口返回里的 uid、昵称、逐笔余额一律不上页。
+TP = D.get("topups") or {}
+tp_rows = ""
+for w in TP.get("weeks", []):
+    notes = []
+    if w.get("partial_collection"):
+        notes.append("首周采集不完整（余额采集 12-08 才启用）")
+    if not w.get("complete"):
+        notes.append("本周未结束")
+    if w.get("attempts") is None:
+        rng = f'{w["start"][5:]} ~ {w["end"][5:]}'
+        tp_rows += (f'<tr><td class="mono">{rng}</td><td class="mono">—</td>'
+                    f'<td class="num mono">—</td><td class="num mono">—</td>'
+                    f'<td class="num mono">—</td>'
+                    f'<td class="note">本周暂无完整日数据</td></tr>')
+        continue
+    if w.get("unknown") or w.get("not_observed"):
+        notes.append(f'另有 {w.get("unknown",0)} 次未知、{w.get("not_observed",0)} 次未观察到增币'
+                     f'（都<b>不等于</b>支付失败）')
+    rng = f'{w["start"][5:]} ~ {w["end"][5:]}'
+    tp_rows += (f'<tr><td class="mono">{rng}</td><td class="mono">{w["through"][5:]}</td>'
+                f'<td class="num mono">{w["players"]}</td>'
+                f'<td class="num mono">{w["attempts"]}</td>'
+                f'<td class="num mono">{n(w["coins"])}</td>'
+                f'<td class="note">{"；".join(notes) or "—"}</td></tr>')
+
+TOPUP_SECTION = f"""
+<section><h2><span class="chap">Top-ups</span>Camel 充值记录<span class="tag">沙特周一~周日</span></h2>
+<div class="card"><div class="ch"><div class="t">每周观测增币</div>
+<span class="tag">取证截止 {TP.get("as_of") or "—"}</span></div><div class="cb">
+<p class="note" style="margin:0 0 6px"><b>每周在 Camel 里面的 Coins 充值，非百分百准确，仅供参考。</b></p>
+<p class="note" style="margin:0 0 10px">按 Camel 发起充值跳转后观察到的 Loops Coins 余额增加统计；赠币、退款及观察期间消费都可能影响结果，<b>不代表现金充值金额或已验证的净收入</b>。</p>
+<table style="min-width:760px"><thead><tr><th>归属周<span class="note">（沙特）</span></th><th>已统计至<span class="note">（沙特日）</span></th><th class="num">观察到增币人数<span class="note"><br>全周去重</span></th><th class="num">观察到增币次数</th><th class="num">Loops Coins 观测增量</th><th>覆盖说明</th></tr></thead>
+<tbody>{tp_rows or '<tr><td colspan="6" class="note">暂无数据</td></tr>'}</tbody></table>
+</div></div></section>
+""" if TP else ""
+
 SEG_SECTION = f"""
 <section><h2><span class="chap">Segments</span>玩家分层<span class="tag">{FW} 活跃玩家 · n={len(U)}</span></h2>
 <div class="two">
@@ -521,6 +561,7 @@ HTML = f'''<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name
 <tbody>{hrow}</tbody></table>
 </div></div></section>
 
+{TOPUP_SECTION}
 {SEG_SECTION}
 <section><h2><span class="chap">Retention</span>留存</h2>
 <div class="card"><div class="ch"><div class="t">逐日留存</div><span class="tag">{W["retention_start"][5:]} 起 · 未成熟不画点</span></div><div class="cb">

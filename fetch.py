@@ -3,7 +3,7 @@
 读 config.env → 拉后台 API + Redshift → 写 data.json
 凭据只从 config.env 读取，不打印、不落盘到 data.json。
 """
-import json, os, sys, time, urllib.request, urllib.error, datetime as dt
+import json, os, sys, time, urllib.request, urllib.error, urllib.parse, datetime as dt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 2026-11-17 起改用 server-game.letskix.com 的 app 41013（Kite 给的新地址）。
@@ -275,6 +275,119 @@ def api(cfg, path, **params):
     if err:
         sys.exit(f"抓 {path} 失败：{err}。本次不发布，保留上一版页面。")
     return data
+
+
+# ── Camel 充值记录（native-topups）──────────────────────────────────
+# 2026-12-13 开发给的需求：每周统计「在 Camel 里发起充值跳转后观察到的 Loops Coins
+# 余额增加」。❗这**不是现金充值额、也不是已验证净收入**：赠币、退款、观察期间的消费
+# 都会混进来，页面上必须常驻这句免责说明。
+#
+# 口径（开发文档 §4，全部实测对过账）：
+#   · 固定筛选 dataSource=1011 / sourceApp=loops / environment=production / includeTest=false
+#   · 一周 = 沙特周一 00:00 ~ 下周一 00:00，**上界不含**；本周只取到最后一个完整沙特日
+#   · 归属日用后台的 dispatchedAt（首次收到的充值跳转）
+#   · 只有 state=increased 的 increaseCoins 计入，**整数相加**（别过浮点）
+#   · 按后台稳定 id 去重；人数 = 全周 playerId 去重，同一人多次仍算多次
+#   · unknown / not_observed **不算已观察增币，也不等于支付失败**
+#
+# 🔴 两个实测踩出来的坑：
+#   ① **`pageSummary` 的 scope 是 `page`**：第一页满 200 条时它只统计那一页。
+#      12-07~12-13 全状态共 275 条，第一页的 pageSummary 只报 increasedAttempts=23，
+#      而真实是 41 次 / 312,571 coins。**绝不能拿 pageSummary 当窗口合计**，
+#      必须沿 nextCursor 翻到底、自己聚合。
+#   ② 要展示 unknown / not_observed 的次数就**必须读全状态**（不传 increasedOnly），
+#      不能从正差筛选的结果倒推——正差那一版把它们全报成 0。
+# 两种读法的 increased 结果完全一致（41 次 / 20 人 / 312,571），所以统一读全状态。
+#
+# ⚠️ 正式余额采集**北京时间 2026-12-08 才启用**，首周（沙特 12-07 当周）采集不完整，
+#    更早的周没有快照、**不能补造**。所以历史从 TOPUP_FIRST_WEEK 起。
+TOPUP_FIRST_WEEK = "2026-12-07"      # 沙特周一；余额采集启用那一周
+
+
+def api_q(cfg, path, **params):
+    """同 api()，但查询参数做标准 URL 编码。
+
+    cursor 是后台给的不透明串（base64url），必须编码后回传；api() 不编码。
+    """
+    qs = urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        f"{HOST}{BASE}/{path}?{qs}",
+        headers={"Accept": "application/json", "Cookie": cfg["CAMEL_COOKIE"],
+                 "User-Agent": "camel-dashboard/1.0"})
+    data, err = http_json(req, what=path)
+    if err:
+        sys.exit(f"抓 {path} 失败：{err}。本次不发布，保留上一版页面。")
+    return data
+
+
+def riyadh_midnight_utc(day):
+    """沙特某日 00:00 对应的 UTC 时刻（沙特 = UTC+3）。
+
+    沙特 2026-12-07 00:00 → UTC 2026-12-06T21:00:00.000Z（与开发文档的例子一致）。
+    """
+    x = dt.date.fromisoformat(day) - dt.timedelta(days=1)
+    return f"{x.isoformat()}T21:00:00.000Z"
+
+
+def monday_of(day):
+    x = dt.date.fromisoformat(day)
+    return x - dt.timedelta(days=x.weekday())
+
+
+def fetch_topups(cfg, b):
+    """按沙特周拉充值跳转的观测增币，只返回**聚合值**。
+
+    ❗接口返回里带 displayName / uid / playerId / 逐笔余额。看板是公开页面，
+      这些一个都不能落进 data.json 或 site/，所以这里只往外吐周级聚合数。
+    asOf 用第一次响应的值钉住，后面每次请求都带上，保证所有周同一个取证截止。
+    """
+    weeks, as_of = [], None
+    endd = dt.date.fromisoformat(b)
+    first = monday_of(TOPUP_FIRST_WEEK)
+    cur = first
+    while cur <= endd:
+        w_end = cur + dt.timedelta(days=6)
+        through = min(w_end, endd)                  # 本周只统计到最后一个完整沙特日
+        rows, cursor = {}, None
+        while True:
+            params = {"dataSource": "1011", "sourceApp": "loops",
+                      "environment": "production", "includeTest": "false",
+                      "pageSize": 200,
+                      "from": riyadh_midnight_utc(cur.isoformat()),
+                      "to": riyadh_midnight_utc((through + dt.timedelta(days=1)).isoformat())}
+            if as_of:
+                params["asOf"] = as_of
+            if cursor:
+                params["cursor"] = cursor
+            j = api_q(cfg, "native-topups", **params)
+            as_of = as_of or j.get("asOf")
+            for r in j.get("rows") or []:
+                rows[r["id"]] = r                   # 按后台稳定 id 去重
+            cursor = j.get("nextCursor")
+            if not cursor:
+                break
+        inc = [r for r in rows.values() if r.get("state") == "increased"]
+        weeks.append({
+            "start": cur.isoformat(), "end": w_end.isoformat(),
+            "through": through.isoformat(), "complete": through == w_end,
+            "players": len(set(r["playerId"] for r in inc)),
+            "attempts": len(inc),
+            "coins": sum(int(r["increaseCoins"]) for r in inc),
+            "unknown": sum(1 for r in rows.values() if r.get("state") == "unknown"),
+            "not_observed": sum(1 for r in rows.values() if r.get("state") == "not_observed"),
+            "partial_collection": cur == first})
+        print(".", end="", flush=True)
+        cur = w_end + dt.timedelta(days=1)
+    # 周一就该出现新的一周；它还没有完整沙特日时显示「暂无完整日数据」而不是填 0
+    this_week = monday_of((dt.datetime.utcnow() + dt.timedelta(hours=3)).date().isoformat())
+    if this_week > endd and this_week >= first:
+        weeks.append({"start": this_week.isoformat(),
+                      "end": (this_week + dt.timedelta(days=6)).isoformat(),
+                      "through": None, "complete": False, "players": None,
+                      "attempts": None, "coins": None, "unknown": None,
+                      "not_observed": None, "partial_collection": False})
+    print()
+    return {"as_of": as_of, "weeks": weeks}
 
 
 def datechunks(a, b, days=7):
@@ -573,6 +686,11 @@ def main():
             "rank_top10": round(rk[9]) if len(rk) > 9 else (round(rk[-1]) if rk else 0),
             "rank_median": round(rk[len(rk) // 2]) if rk else 0,
             "rank_total": round(sum(rk))})
+
+    print(f"· Camel 充值记录（沙特周，{TOPUP_FIRST_WEEK} 起）", end="", flush=True)
+    out["topups"] = fetch_topups(cfg, B)
+    _tw = out["topups"]["weeks"]
+    print(f"  {len(_tw)} 周，取证截止 {out['topups']['as_of']}")
 
     print("· Redshift：跨游戏留存")
     d1c = (dt.date.fromisoformat(B) - dt.timedelta(days=1)).isoformat()
