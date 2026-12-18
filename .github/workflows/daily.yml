@@ -28,7 +28,12 @@ jobs:
     # 的退避（单个调用最多 5+10+20+30+60 = 125s），30 分钟会被撞满。
     # 实测 49203089510 就是跑满 30 分被砍，而且**超时在 Actions 上显示成 cancelled**
     # ——既不是绿勾也不是红叉，更容易被忽略。判停更还是看 origin/main 有没有新提交。
-    timeout-minutes: 50
+    # 2026-12-18 从 50 提到 90：后台开始频繁吐 503 waking（算不出聚合报告时的新说法），
+    # 每撞一次就要 5s 一轮地轮询到它醒，一次跑批实测 12 次，累积把 50 分钟吃满了
+    # （run 50298942497 跑到「逐日 spin 明细」倒数几天被砍）。
+    # 仓库是 public，Actions 分钟数免费，加时间只花墙钟；cron 间隔 4 小时，90 分钟不会叠车。
+    # ❗超时在 Actions 上显示成 cancelled，不是红叉。判停更仍然看 origin/main 的「刷新看板」提交。
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
