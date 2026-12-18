@@ -36,6 +36,9 @@ MAINTENANCE_WAITS = [30, 60, 120, 240, 480]   # 秒，累计约 15 分钟
 # 判别依据就是耗时：停机是 nginx 直接吐维护页（亚秒级），超时必然接近 15 秒。
 SLOW_503_SECS = 12                      # 503 来得比这慢 = 网关超时，不是停机
 TIMEOUT_WAITS = [5, 10, 20, 30, 60]     # 超时型 503 的快速重试，累计约 2 分钟
+WAKE_POLL = 5                           # 后台冷启动（status=waking）时的轮询间隔
+WAKE_BUDGET = 300                       # 等冷启动的总预算（秒）。实测 16s 就醒，300s 足够宽
+NET_WAITS = [5, 10, 20, 30, 60, 60, 60]  # 网络层错误的重试间隔，累计约 4 分钟
 
 # 2026-12-11：503 还有**第三种**，和前两种长得又不一样，别再只按耗时判。
 # 这次挂的是 summary（聚合接口）：它走 2026-11-18 起的异步排队通道，轮询过程中会
@@ -46,16 +49,32 @@ TIMEOUT_WAITS = [5, 10, 20, 30, 60]     # 超时型 503 的快速重试，累计
 # 而后台其实活得好好的（同一时刻登录正常、1 天窗口 0.5 秒出结果）。
 # 真实含义是「排队中的那份报告这一下没取到」，retryable=true，继续轮询即可，
 # **不该消耗停机退避的额度**。判别依据是 body 不是耗时。
-def is_queue_hiccup(e):
-    """503 的 body 是 JSON analytics_unavailable → 排队抖动，不是停机。
+def err_json(e):
+    """把 HTTPError 的 body 读出来解析成 dict。
 
-    ❗会把 e 的 body 读掉，调用方不要再 e.read()。
+    ❗body 是流，只能读一次 —— 所以判别 503 属于哪一种必须先调它拿到 dict，
+      再把 dict 喂给下面几个 is_* 判别器，不要让每个判别器各读一次。
     """
     try:
-        j = json.loads(e.read().decode())
+        return json.loads(e.read().decode()) or {}
     except Exception:
-        return False
+        return {}
+
+
+def is_queue_hiccup(j):
+    """503 body = JSON analytics_unavailable → 排队抖动，不是停机。"""
     return isinstance(j, dict) and (j.get("error") or {}).get("code") == "analytics_unavailable"
+
+
+def is_waking(j):
+    """503 body = JSON status=waking → 后台服务在冷启动（2026-12-18 新发现）。
+
+    形如 {"status":"waking","game_id":"1013","message":"服务暂时不可用，请稍后重试"}，
+    亚秒返回。**这是会自己好的**，和真停机完全不同：实测持续轮询 16 秒就醒了。
+    ❗千万别按 MAINTENANCE_WAITS 退避 —— 30/60/120/240/480 的间隔里服务会重新睡回去，
+      下一次请求又撞上冷启动，于是永远醒不过来。这正是 12-16~12-18 停更 36 小时的原因。
+    """
+    return isinstance(j, dict) and j.get("status") == "waking"
 
 
 def merge_active_retention(day_ar, a, b):
@@ -111,6 +130,10 @@ def http_json(req, what, tries=3):
     waited = 0.0      # 排队累计等待
     polls = 0
     hiccups = 0       # 排队期间的 analytics_unavailable 次数
+    wakes = 0         # 撞上冷启动的次数
+    woke = 0.0        # 等冷启动累计用掉的秒数
+    neterr = 0        # 网络层错误次数（连接重置 / DNS 抖动）
+    net_waits = list(NET_WAITS)
     while True:
         t0 = time.time()
         try:
@@ -140,8 +163,19 @@ def http_json(req, what, tries=3):
             if e.code == 401:
                 raise
             if is_maintenance(e.code):
-                # 三种 503，判别顺序：先看 body（排队抖动），再看耗时（网关超时 / 停机维护）。
-                if is_queue_hiccup(e):
+                # 四种 503，判别顺序：先看 body（排队抖动 / 冷启动），再看耗时（网关超时 / 真停机）。
+                j = err_json(e)        # ❗body 只能读一次，下面统一用这个 dict
+                if is_waking(j):
+                    wakes += 1
+                    if woke + WAKE_POLL > WAKE_BUDGET:
+                        return None, (f"后台冷启动（status=waking）持续 {WAKE_BUDGET}s 没醒"
+                                      f"（轮询 {wakes} 次）——比平时久得多，可能真的挂了")
+                    if wakes == 1:
+                        print(f"  后台在冷启动（HTTP {e.code} waking），每 {WAKE_POLL}s 轮询直到醒…（{what}）")
+                    time.sleep(WAKE_POLL)
+                    woke += WAKE_POLL
+                    continue
+                if is_queue_hiccup(j):
                     hiccups += 1
                     if waited + 3 > PENDING_BUDGET:
                         return None, (f"排队期间后台反复吐 analytics_unavailable"
@@ -176,10 +210,19 @@ def http_json(req, what, tries=3):
                 return None, f"HTTP {e.code}"
             time.sleep(3)
         except Exception as e:
-            attempt += 1
-            if attempt >= tries:
-                return None, str(e)
-            time.sleep(3)
+            # 网络层错误（不是后台给的 HTTP 状态码），两类都见过：
+            #   · ConnectionResetError —— 后台冷启动时直接把 TCP 连接掐掉
+            #   · URLError "nodename nor servname" —— 本机 DNS 瞬时解析失败
+            #     （2026-12-18 实测，装了 VPN 的机器上尤其容易，一次抖动就能
+            #      废掉一次跑了十几分钟的抓数）
+            # 这类错误不是"请求有问题"，等一会儿基本都能好，所以退避到约 4 分钟再放弃。
+            if net_waits:
+                w = net_waits.pop(0)
+                neterr += 1
+                print(f"  网络错误 {type(e).__name__}，{w}s 后重试…（{what}）")
+                time.sleep(w)
+                continue
+            return None, f"{type(e).__name__}: {e}（重试 {neterr} 次仍不通，多半是本机网络/DNS）"
 
 
 def login(password, username="admin"):
