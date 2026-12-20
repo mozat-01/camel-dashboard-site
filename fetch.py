@@ -37,7 +37,10 @@ MAINTENANCE_WAITS = [30, 60, 120, 240, 480]   # 秒，累计约 15 分钟
 SLOW_503_SECS = 12                      # 503 来得比这慢 = 网关超时，不是停机
 TIMEOUT_WAITS = [5, 10, 20, 30, 60]     # 超时型 503 的快速重试，累计约 2 分钟
 WAKE_POLL = 5                           # 后台冷启动（status=waking）时的轮询间隔
-WAKE_BUDGET = 300                       # 等冷启动的总预算（秒）。实测 16s 就醒，300s 足够宽
+# 等 waking 的总预算（秒）。单次请求本来 1~2s 就回，但**跑批时后台会被我们自己压垮**，
+# 一次跑批约 280 个聚合请求，后台排队跟不上就持续吐 waking。CI 有 90 分钟上限不能等太久，
+# 本地重跑可以用 CAMEL_WAKE_BUDGET 调大。根治办法是少发请求（缓存历史日），见 README。
+WAKE_BUDGET = int(os.environ.get("CAMEL_WAKE_BUDGET") or 300)
 NET_WAITS = [5, 10, 20, 30, 60, 60, 60]  # 网络层错误的重试间隔，累计约 4 分钟
 
 # 2026-12-11：503 还有**第三种**，和前两种长得又不一样，别再只按耗时判。
@@ -300,21 +303,40 @@ def load_config():
     return cfg
 
 
+def relogin(cfg):
+    """跑批中途会话失效时就地换一张新票，返回是否换成功。
+
+    ❗一次跑批 20 多分钟、约 280 个请求，实测会在**最后几步**撞 401
+      （2026-12-19 本地跑到「周榜赛期」时整轮作废，前面二十分钟全白跑）。
+      有 CAMEL_PASSWORD 就就地重登重试一次，别让已经抓到的数据白扔。
+    """
+    if not cfg.get("CAMEL_PASSWORD"):
+        return False
+    print("  会话失效（401），就地重新登录换票…")
+    cfg["CAMEL_COOKIE"] = login(cfg["CAMEL_PASSWORD"],
+                                cfg.get("CAMEL_USERNAME", "admin"))
+    return True
+
+
 def api(cfg, path, **params):
     params.setdefault("sourceApp", "loops")
     params.setdefault("includeTest", "false")
     qs = "&".join(f"{k}={v}" for k, v in params.items())
-    req = urllib.request.Request(
-        f"{HOST}{BASE}/{path}?{qs}",
-        headers={"Accept": "application/json", "Cookie": cfg["CAMEL_COOKIE"],
-                 "User-Agent": "camel-dashboard/1.0"})
-    try:
-        data, err = http_json(req, what=path)
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            sys.exit("后台返回 401：会话失效了。填了 CAMEL_PASSWORD 的话重跑即可自动换票；"
-                     "用手填 Cookie 的话按 config.env 里的说明重取一次。")
-        raise
+    for attempt in (1, 2):
+        req = urllib.request.Request(
+            f"{HOST}{BASE}/{path}?{qs}",
+            headers={"Accept": "application/json", "Cookie": cfg["CAMEL_COOKIE"],
+                     "User-Agent": "camel-dashboard/1.0"})
+        try:
+            data, err = http_json(req, what=path)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 1 and relogin(cfg):
+                continue
+            if e.code == 401:
+                sys.exit("后台返回 401：会话失效了。填了 CAMEL_PASSWORD 的话重跑即可自动换票；"
+                         "用手填 Cookie 的话按 config.env 里的说明重取一次。")
+            raise
     if err:
         sys.exit(f"抓 {path} 失败：{err}。本次不发布，保留上一版页面。")
     return data
@@ -353,11 +375,18 @@ def api_q(cfg, path, **params):
     cursor 是后台给的不透明串（base64url），必须编码后回传；api() 不编码。
     """
     qs = urllib.parse.urlencode(params)
-    req = urllib.request.Request(
-        f"{HOST}{BASE}/{path}?{qs}",
-        headers={"Accept": "application/json", "Cookie": cfg["CAMEL_COOKIE"],
-                 "User-Agent": "camel-dashboard/1.0"})
-    data, err = http_json(req, what=path)
+    for attempt in (1, 2):
+        req = urllib.request.Request(
+            f"{HOST}{BASE}/{path}?{qs}",
+            headers={"Accept": "application/json", "Cookie": cfg["CAMEL_COOKIE"],
+                     "User-Agent": "camel-dashboard/1.0"})
+        try:
+            data, err = http_json(req, what=path)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 1 and relogin(cfg):
+                continue
+            raise
     if err:
         sys.exit(f"抓 {path} 失败：{err}。本次不发布，保留上一版页面。")
     return data
