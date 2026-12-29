@@ -3,7 +3,7 @@
 读 config.env → 拉后台 API + Redshift → 写 data.json
 凭据只从 config.env 读取，不打印、不落盘到 data.json。
 """
-import json, os, sys, time, urllib.request, urllib.error, urllib.parse, datetime as dt
+import json, os, re, sys, time, urllib.request, urllib.error, urllib.parse, datetime as dt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 2026-11-17 起改用 server-game.letskix.com 的 app 41013（Kite 给的新地址）。
@@ -505,7 +505,21 @@ def mondays(a, b):
     return out
 
 
+ROW_CAP = 1000   # MCP 端点允许的最大 limit
+
+
 def redshift(sql, tries=6):
+    """跑一条 Redshift 查询，自动补 limit 并在贴到上限时报警。
+
+    ❗不写 limit 时端点**默认只返回 100 行，而且是静默截断**——不报错、不提示。
+      2026-12-24 兑换逐日表就是这么断的：窗口从 09-15 起算，第 101 天正好是 12-24，
+      于是 12-24 起「兑换人数/兑换 Coins」全渲染成 0，而前面的日子都正常，
+      看上去像游戏侧改了什么，实际是我们自己被截断了，查了很久。
+      所以统一在这里补 limit，并在行数贴着上限时喊一声——
+      贴上限就意味着后面还有数据没拿到。
+    """
+    if not re.search(r"\blimit\s+\d+\s*$", sql.strip(), re.I):
+        sql = sql.rstrip() + f" limit {ROW_CAP}"
     sys.path.insert(0, HERE)
     import mcpq
     for i in range(tries):
@@ -514,7 +528,11 @@ def redshift(sql, tries=6):
             r = mcpq.call(s, "query", {"sql": sql}, timeout=600)
             t = r["result"]["content"][0]["text"]
             if '"error"' not in t[:40]:
-                return json.loads(t)["rows"]
+                rows = json.loads(t)["rows"]
+                if len(rows) >= ROW_CAP:
+                    print(f"  ⚠️ 返回 {len(rows)} 行，已贴到上限 {ROW_CAP}，"
+                          f"后面的数据被截断了，这条查询要改成分段拉！", file=sys.stderr)
+                return rows
         except Exception:
             pass
         time.sleep(8)
